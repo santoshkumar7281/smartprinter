@@ -40,6 +40,9 @@ class Settings(BaseSettings):
     # Storage
     storage_backend: str = "local"
     local_storage_dir: str = "./storage_data"
+    static_web_dir: str = ""
+    seed_demo_shop: bool = False
+    expose_dev_verification_code: bool = False
     s3_bucket: str = ""
     s3_region: str = "us-east-1"
     s3_endpoint_url: str = ""
@@ -73,8 +76,11 @@ class Settings(BaseSettings):
     @field_validator("database_url", mode="before")
     @classmethod
     def normalize_db_url(cls, v: str) -> str:
-        if isinstance(v, str) and v.startswith("postgres://"):
-            return v.replace("postgres://", "postgresql+psycopg://", 1)
+        if isinstance(v, str):
+            if v.startswith("postgres://"):
+                return v.replace("postgres://", "postgresql+psycopg://", 1)
+            if v.startswith("postgresql://"):
+                return v.replace("postgresql://", "postgresql+psycopg://", 1)
         return v
 
     @property

@@ -182,7 +182,9 @@ def register_shop(
         refresh_token=refresh,
         expires_in=settings.access_token_expire_minutes * 60,
         user=build_user_response(db, user),
-        verification_code_dev=verification_code if (settings.debug and not settings.smtp_host) else None,
+        verification_code_dev=verification_code
+        if ((settings.debug or settings.expose_dev_verification_code) and not settings.smtp_host)
+        else None,
     )
 
 
@@ -252,7 +254,7 @@ def resend_verification(payload: ResendVerificationRequest, db: Session = Depend
     settings = get_settings()
     logger.info("Resent verification code for %s: %s", user.email, code)
     resp = {"message": "Verification code sent."}
-    if settings.debug and not settings.smtp_host:
+    if (settings.debug or settings.expose_dev_verification_code) and not settings.smtp_host:
         resp["verification_code_dev"] = code
     return resp
 

@@ -1,9 +1,12 @@
 import asyncio
 import logging
 from contextlib import asynccontextmanager
+from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 
 from app.api.v1.router import api_router
@@ -27,7 +30,9 @@ async def lifespan(_app: FastAPI):
     Base.metadata.create_all(bind=engine)
     db = SessionLocal()
     try:
-        seed_platform_defaults(db, create_dev_demo_shop=(not settings.is_production))
+        seed_platform_defaults(
+            db, create_dev_demo_shop=(not settings.is_production or settings.seed_demo_shop)
+        )
     finally:
         db.close()
 
@@ -92,6 +97,24 @@ def create_app() -> FastAPI:
         }
 
     app.include_router(api_router, prefix=settings.api_v1_prefix)
+
+    # Optionally serve built React production bundle from same HTTPS origin (cloud single-service mode)
+    if settings.static_web_dir:
+        web_dir = Path(settings.static_web_dir).resolve()
+        if web_dir.exists() and (web_dir / "index.html").exists():
+            assets_dir = web_dir / "assets"
+            if assets_dir.exists():
+                app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+            @app.get("/{full_path:path}", include_in_schema=False)
+            async def serve_spa(full_path: str):
+                if full_path.startswith("api/") or full_path in ("api", "docs", "redoc", "openapi.json", "health"):
+                    raise HTTPException(status_code=404, detail="Not found")
+                candidate = (web_dir / full_path).resolve()
+                if full_path and web_dir in candidate.parents and candidate.is_file():
+                    return FileResponse(str(candidate))
+                return FileResponse(str(web_dir / "index.html"))
+
     return app
 
 
