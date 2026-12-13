@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Node / Web
+node_modules/
+web/dist/
+web/.vite/
+*.tsbuildinfo
+
+# Builds & Installers
+build/
+dist/
+*.spec.bak
+
+# Local env & runtime data
+.env
+*.db
+*.db-shm
+*.db-wal
+*.sqlite3
+backend/storage_data/
+desktop_data/
+logs/
+*.log
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
