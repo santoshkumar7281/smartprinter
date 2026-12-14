@@ -279,3 +279,46 @@ def test_concurrent_customer_requests_unique_queue_numbers(client):
     assert all(s == 201 for s in statuses), results
     queue_numbers = [r[1]["queue_number"] for r in results]
     assert len(set(queue_numbers)) == 10, f"Duplicate queue numbers detected: {queue_numbers}"
+
+
+def test_idempotent_retry_and_413_oversized_upload(client):
+    reg = register_shop_helper(client, email="idemp@shop.in", shop_name="Safe Upload Print")
+    slug = reg["shop_slug"]
+    shop_id = reg["shop_id"]
+    headers = reg["headers"]
+
+    # Set max upload size to 1 MB to verify HTTP 413 handling cleanly
+    client.patch(
+        f"/api/v1/shops/{shop_id}/settings",
+        headers=headers,
+        json={"max_upload_size_mb": 1},
+    )
+    pdf_oversized = make_sample_pdf_bytes(1) + b"\n%" + (b"X" * (1100 * 1024))
+    too_big = client.post(
+        f"/api/v1/public/shops/{slug}/requests",
+        files=[("files", ("huge.pdf", pdf_oversized, "application/pdf"))],
+        data={"options_json": json.dumps([{"copies": 1}])},
+    )
+    assert too_big.status_code == 413
+    assert "exceeds the maximum size limit" in too_big.json()["detail"]
+
+    # Same X-Idempotency-Key retried twice MUST NOT create a duplicate print request
+    pdf_small = make_sample_pdf_bytes(1)
+    idem_headers = {"X-Idempotency-Key": "mobile-retry-key-001"}
+    first = client.post(
+        f"/api/v1/public/shops/{slug}/requests",
+        headers=idem_headers,
+        files=[("files", ("notes.pdf", pdf_small, "application/pdf"))],
+        data={"options_json": json.dumps([{"copies": 1}])},
+    )
+    second = client.post(
+        f"/api/v1/public/shops/{slug}/requests",
+        headers=idem_headers,
+        files=[("files", ("notes.pdf", pdf_small, "application/pdf"))],
+        data={"options_json": json.dumps([{"copies": 1}])},
+    )
+    assert first.status_code == 201 and second.status_code == 201
+    assert first.json()["request_id"] == second.json()["request_id"]
+    assert first.json()["queue_number"] == second.json()["queue_number"]
+    all_reqs = client.get(f"/api/v1/shops/{shop_id}/requests", headers=headers).json()
+    assert len(all_reqs) == 1

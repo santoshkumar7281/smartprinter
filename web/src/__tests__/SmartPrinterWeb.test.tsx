@@ -232,4 +232,18 @@ describe("SmartPrinter Web Platform", () => {
     expect(screen.getByText(/notes\.pdf/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Cancel Print Request/i })).toBeInTheDocument();
   });
+
+  it("translates raw 'Failed to fetch' network errors into clear messages with Retry", async () => {
+    vi.spyOn(globalThis, "fetch").mockRejectedValue(new TypeError("Failed to fetch"));
+
+    renderAt("/s/sri-sai-select");
+
+    await waitFor(() =>
+      expect(
+        screen.getByText(/Cannot connect to printing server\. Please check your internet connection/i)
+      ).toBeInTheDocument()
+    );
+    expect(screen.queryByText(/^Failed to fetch$/i)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Retry/i })).toBeInTheDocument();
+  });
 });

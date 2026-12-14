@@ -1,8 +1,11 @@
 import json
+import logging
+import time
 from datetime import timedelta
-from typing import List, Optional
+from threading import Lock
+from typing import Dict, List, Optional, Tuple
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Request, Response, UploadFile, status
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -46,7 +49,38 @@ from app.services.queue_engine import (
 from app.services.realtime import realtime_hub
 from app.storage.service import get_storage_backend
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/public", tags=["Customer QR Portal & Public"])
+
+# Short-lived idempotency cache (10 min TTL) preventing duplicate print requests when mobile clients retry
+_IDEMPOTENCY_LOCK = Lock()
+_IDEMPOTENCY_CACHE: Dict[str, Tuple[float, str]] = {}
+_IDEMPOTENCY_TTL_SECONDS = 600.0
+
+
+def _lookup_idempotent_request(shop_id: str, key: Optional[str]) -> Optional[str]:
+    if not key or len(key) > 128:
+        return None
+    now = time.monotonic()
+    composite = f"{shop_id}:{key.strip()}"
+    with _IDEMPOTENCY_LOCK:
+        # Opportunistically prune expired entries
+        if len(_IDEMPOTENCY_CACHE) > 500:
+            expired = [k for k, (ts, _) in _IDEMPOTENCY_CACHE.items() if now - ts > _IDEMPOTENCY_TTL_SECONDS]
+            for k in expired:
+                _IDEMPOTENCY_CACHE.pop(k, None)
+        entry = _IDEMPOTENCY_CACHE.get(composite)
+        if entry and (now - entry[0]) <= _IDEMPOTENCY_TTL_SECONDS:
+            return entry[1]
+    return None
+
+
+def _store_idempotent_request(shop_id: str, key: Optional[str], request_id: str) -> None:
+    if not key or len(key) > 128:
+        return
+    composite = f"{shop_id}:{key.strip()}"
+    with _IDEMPOTENCY_LOCK:
+        _IDEMPOTENCY_CACHE[composite] = (time.monotonic(), request_id)
 
 
 def _get_public_shop(db: Session, shop_slug: str) -> Shop:
@@ -228,6 +262,7 @@ async def submit_customer_print_request(
     customer_name: Optional[str] = Form(default=None),
     customer_phone: Optional[str] = Form(default=None),
     customer_note: Optional[str] = Form(default=None),
+    x_idempotency_key: Optional[str] = Header(default=None, alias="X-Idempotency-Key"),
     db: Session = Depends(get_db),
 ):
     shop = _get_public_shop(db, shop_slug)
@@ -238,6 +273,39 @@ async def submit_customer_print_request(
             status_code=400,
             detail="This shop is not accepting new printing requests right now.",
         )
+
+    # Deduplicate safe retries from flaky mobile networks
+    existing_req_id = _lookup_idempotent_request(shop.id, x_idempotency_key)
+    if existing_req_id:
+        existing_req = (
+            db.query(PrintRequest)
+            .filter(PrintRequest.id == existing_req_id, PrintRequest.shop_id == shop.id)
+            .first()
+        )
+        if existing_req is not None:
+            logger.info(
+                "Idempotent retry matched existing request %s for shop=%s",
+                existing_req.queue_number,
+                shop.slug,
+            )
+            currency = shop.settings.currency if shop.settings else "INR"
+            app_settings = get_settings()
+            return {
+                "request_id": existing_req.id,
+                "queue_number": existing_req.queue_number,
+                "queue_position": compute_queue_position(db, shop.id, existing_req.id),
+                "tracking_token": existing_req.tracking_token,
+                "tracking_url": f"{app_settings.public_web_url.rstrip('/')}/track/{existing_req.tracking_token}",
+                "status": existing_req.status,
+                "total_pages": existing_req.total_pages,
+                "bw_pages": existing_req.bw_pages,
+                "color_pages": existing_req.color_pages,
+                "total_copies": existing_req.total_copies,
+                "estimated_price": existing_req.estimated_price,
+                "currency": currency,
+                "documents": [serialize_document(d) for d in existing_req.documents],
+                "created_at": existing_req.created_at,
+            }
 
     settings_row = shop.settings or db.query(ShopSetting).filter(ShopSetting.shop_id == shop.id).first()
     if settings_row is None:
@@ -262,9 +330,24 @@ async def submit_customer_print_request(
     validated_uploads = []
     pricing_inputs = []
     supported_papers = {p.upper() for p in (settings_row.supported_paper_sizes or ["A4"])}
+    max_file_bytes = settings_row.max_upload_size_mb * 1024 * 1024
+    total_upload_bytes = 0
 
     for idx, up_file in enumerate(files):
         raw_bytes = await up_file.read()
+        total_upload_bytes += len(raw_bytes)
+        if len(raw_bytes) > max_file_bytes:
+            logger.warning(
+                "Upload rejected (too large): shop=%s filename=%s size=%d limit=%d",
+                shop.slug,
+                up_file.filename,
+                len(raw_bytes),
+                max_file_bytes,
+            )
+            raise HTTPException(
+                status_code=413,
+                detail=f"Upload failed because '{up_file.filename or 'file'}' exceeds the maximum size limit of {settings_row.max_upload_size_mb} MB.",
+            )
         try:
             validated = validate_uploaded_document(
                 filename=up_file.filename or f"document_{idx + 1}.pdf",
@@ -273,6 +356,12 @@ async def submit_customer_print_request(
                 max_size_mb=settings_row.max_upload_size_mb,
             )
         except ValueError as exc:
+            logger.warning(
+                "Upload validation failed: shop=%s filename=%s reason=%s",
+                shop.slug,
+                up_file.filename,
+                exc,
+            )
             raise HTTPException(status_code=400, detail=str(exc))
 
         opt = parsed_options[idx] if idx < len(parsed_options) and isinstance(parsed_options[idx], dict) else {}
@@ -454,6 +543,16 @@ async def submit_customer_print_request(
         )
         db.commit()
         db.refresh(req_obj)
+        _store_idempotent_request(shop.id, x_idempotency_key, req_obj.id)
+        logger.info(
+            "Print request created: shop=%s queue=%s files=%d total_bytes=%d price=%s %s",
+            shop.slug,
+            req_obj.queue_number,
+            len(stored_meta),
+            total_upload_bytes,
+            quote.currency,
+            quote.estimated_price,
+        )
     except Exception:
         db.rollback()
         for k in saved_keys:

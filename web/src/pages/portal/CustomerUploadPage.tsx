@@ -6,11 +6,12 @@ import {
   FileText,
   Info,
   Printer,
+  RefreshCw,
   ShieldCheck,
   Trash2,
   Upload,
 } from "lucide-react";
-import { apiRequest } from "../../api/client";
+import { apiRequest, apiUploadFormData } from "../../api/client";
 import type {
   CustomerSubmissionResponse,
   PriceQuoteResponse,
@@ -29,20 +30,109 @@ interface PendingFileItem {
   orientation: "portrait" | "landscape";
 }
 
-async function estimateClientFilePages(file: File): Promise<number> {
-  const ext = file.name.split(".").pop()?.toLowerCase() || "";
-  if (ext === "jpg" || ext === "jpeg" || ext === "png") return 1;
-  if (ext === "pdf") {
-    try {
-      const buf = await file.arrayBuffer();
-      const text = new TextDecoder("latin1").decode(buf);
-      const matches = text.match(/\/Type\s*\/Page\b/g);
-      if (matches && matches.length > 0) return matches.length;
-    } catch {
-      // fallback
-    }
+const MIME_TO_EXTENSION: Record<string, string> = {
+  "application/pdf": "pdf",
+  "image/jpeg": "jpg",
+  "image/jpg": "jpg",
+  "image/png": "png",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+};
+
+const EXTENSION_TO_MIME: Record<string, string> = {
+  pdf: "application/pdf",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  png: "image/png",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+};
+
+function createIdempotencyKey(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
   }
-  return 1;
+  return `sp-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+/**
+ * Scan PDF bytes in bounded 64KB chunks to estimate page count without
+ * allocating a giant UTF-16 string in mobile browser memory.
+ */
+function estimatePdfPagesFromBuffer(buffer: ArrayBuffer): number {
+  const bytes = new Uint8Array(buffer);
+  const decoder = new TextDecoder("latin1");
+  const chunkSize = 64 * 1024;
+  let total = 0;
+  let tail = "";
+
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    const slice = bytes.subarray(offset, Math.min(offset + chunkSize, bytes.length));
+    const chunkText = tail + decoder.decode(slice);
+    const matches = chunkText.match(/\/Type\s*\/Page\b/g);
+    if (matches) total += matches.length;
+    // Keep last 32 bytes for boundary overlap
+    tail = chunkText.slice(-32);
+  }
+  return total > 0 ? total : 1;
+}
+
+/**
+ * Materialize an OS-picked File into an immutable in-memory File immediately on selection.
+ *
+ * Why this matters on mobile (Android Chrome / Samsung Internet / iOS Safari):
+ * Mobile document pickers return File handles backed by temporary content:// URIs.
+ * If the file is read once (for page counting) or held in state while the user picks
+ * copies/color, Android revokes or invalidates the stream (ERR_UPLOAD_FILE_CHANGED),
+ * causing fetch()/XHR to fail locally with "Failed to fetch" before reaching the server.
+ */
+function readFileAsArrayBuffer(file: File): Promise<ArrayBuffer> {
+  if (typeof file.arrayBuffer === "function") {
+    return file.arrayBuffer();
+  }
+  return new Promise<ArrayBuffer>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (reader.result instanceof ArrayBuffer) {
+        resolve(reader.result);
+      } else {
+        reject(new Error("Unreadable file buffer"));
+      }
+    };
+    reader.onerror = () => reject(reader.error || new Error("FileReader failed"));
+    reader.readAsArrayBuffer(file);
+  });
+}
+
+async function materializeSafeFile(rawFile: File): Promise<{ safeFile: File; ext: string; pages: number }> {
+  let ext = rawFile.name.includes(".") ? rawFile.name.split(".").pop()?.toLowerCase() || "" : "";
+  if (!ext && rawFile.type) {
+    ext = MIME_TO_EXTENSION[rawFile.type.toLowerCase()] || "";
+  }
+  const safeName =
+    rawFile.name.includes(".") || !ext
+      ? rawFile.name || `document.${ext || "pdf"}`
+      : `${rawFile.name}.${ext}`;
+  const resolvedMime = rawFile.type || EXTENSION_TO_MIME[ext] || "application/octet-stream";
+
+  let buffer: ArrayBuffer;
+  try {
+    buffer = await readFileAsArrayBuffer(rawFile);
+  } catch {
+    throw new Error(
+      `Could not read "${rawFile.name}" from your device. If it is stored in Google Drive or iCloud, download it to your phone first and select it again.`
+    );
+  }
+
+  if (buffer.byteLength === 0) {
+    throw new Error(`File "${rawFile.name}" is empty (0 bytes) and cannot be printed.`);
+  }
+
+  const safeFile = new File([buffer], safeName, {
+    type: resolvedMime,
+    lastModified: rawFile.lastModified || Date.now(),
+  });
+
+  const pages = ext === "pdf" ? estimatePdfPagesFromBuffer(buffer) : 1;
+  return { safeFile, ext, pages };
 }
 
 export const CustomerUploadPage: React.FC = () => {
@@ -61,21 +151,30 @@ export const CustomerUploadPage: React.FC = () => {
   const [customerNote, setCustomerNote] = useState("");
 
   const [submitting, setSubmitting] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<number>(0);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [idempotencyKey, setIdempotencyKey] = useState<string>(() => createIdempotencyKey());
 
-  useEffect(() => {
+  const loadShopInfo = useCallback(() => {
     if (!shopSlug) return;
     setLoading(true);
+    setLoadError(null);
     apiRequest<PublicShopInfo>(`/public/shops/${shopSlug}`, { auth: false })
       .then((data) => {
         setShop(data);
         setLoadError(null);
       })
       .catch((err) => {
-        setLoadError(err instanceof Error ? err.message : "Shop could not be loaded.");
+        setLoadError(
+          err instanceof Error ? err.message : "Cannot connect to printing server. Please try again."
+        );
       })
       .finally(() => setLoading(false));
   }, [shopSlug]);
+
+  useEffect(() => {
+    loadShopInfo();
+  }, [loadShopInfo]);
 
   const refreshQuote = useCallback(async () => {
     if (!shopSlug || files.length === 0) {
@@ -103,7 +202,7 @@ export const CustomerUploadPage: React.FC = () => {
       setQuote(q);
       setQuoteError(null);
     } catch (err) {
-      setQuoteError(err instanceof Error ? err.message : "Invalid printing option.");
+      setQuoteError(err instanceof Error ? err.message : "Could not calculate estimated price.");
     }
   }, [shopSlug, files]);
 
@@ -114,70 +213,89 @@ export const CustomerUploadPage: React.FC = () => {
     return () => clearTimeout(timer);
   }, [refreshQuote]);
 
-  const handleFilesAdded = async (fileList: FileList | null) => {
-    if (!fileList || !shop) return;
+  const handleFilesAdded = async (pickedFiles: File[]) => {
+    if (pickedFiles.length === 0 || !shop) return;
     setSubmitError(null);
     const allowed = new Set(shop.accepted_file_types.map((e) => e.toLowerCase()));
     const maxBytes = shop.max_upload_size_mb * 1024 * 1024;
     const next: PendingFileItem[] = [];
 
-    for (const file of Array.from(fileList)) {
-      const ext = file.name.split(".").pop()?.toLowerCase() || "";
-      if (!allowed.has(ext)) {
+    for (const rawFile of pickedFiles) {
+      const inferredExt =
+        (rawFile.name.includes(".") ? rawFile.name.split(".").pop()?.toLowerCase() : "") ||
+        (rawFile.type ? MIME_TO_EXTENSION[rawFile.type.toLowerCase()] || "" : "");
+
+      if (!inferredExt || !allowed.has(inferredExt)) {
         setSubmitError(
-          `File "${file.name}" (.${ext}) is not allowed. Accepted: ${shop.accepted_file_types
+          `File "${rawFile.name}" (.${inferredExt || "unknown"}) is not allowed. Accepted: ${shop.accepted_file_types
             .map((e) => e.toUpperCase())
             .join(", ")}.`
         );
         continue;
       }
-      if (file.size > maxBytes) {
-        setSubmitError(`"${file.name}" exceeds the ${shop.max_upload_size_mb} MB shop limit.`);
+      if (rawFile.size > maxBytes) {
+        setSubmitError(
+          `Upload failed because "${rawFile.name}" exceeds the ${shop.max_upload_size_mb} MB limit.`
+        );
         continue;
       }
-      const pages = await estimateClientFilePages(file);
-      next.push({
-        id: `${file.name}-${Date.now()}-${Math.random()}`,
-        file,
-        estimatedPages: pages,
-        copies: 1,
-        color_mode: "bw",
-        sides: "single",
-        paper_size: shop.supported_paper_sizes[0] || "A4",
-        page_range: "all",
-        orientation: "portrait",
-      });
+
+      try {
+        const { safeFile, pages } = await materializeSafeFile(rawFile);
+        next.push({
+          id: `${safeFile.name}-${Date.now()}-${Math.random()}`,
+          file: safeFile,
+          estimatedPages: pages,
+          copies: 1,
+          color_mode: "bw",
+          sides: "single",
+          paper_size: shop.supported_paper_sizes[0] || "A4",
+          page_range: "all",
+          orientation: "portrait",
+        });
+      } catch (err) {
+        setSubmitError(
+          err instanceof Error ? err.message : `Could not read "${rawFile.name}". Please re-select it.`
+        );
+      }
     }
 
-    setFiles((prev) => {
-      const combined = [...prev, ...next];
-      if (combined.length > shop.max_files_per_request) {
-        setSubmitError(`Maximum ${shop.max_files_per_request} files allowed per print request.`);
-        return combined.slice(0, shop.max_files_per_request);
-      }
-      return combined;
-    });
+    if (next.length > 0) {
+      setIdempotencyKey(createIdempotencyKey());
+      setFiles((prev) => {
+        const combined = [...prev, ...next];
+        if (combined.length > shop.max_files_per_request) {
+          setSubmitError(`Maximum ${shop.max_files_per_request} files allowed per print request.`);
+          return combined.slice(0, shop.max_files_per_request);
+        }
+        return combined;
+      });
+    }
   };
 
   const updateItem = (id: string, patch: Partial<PendingFileItem>) => {
+    setIdempotencyKey(createIdempotencyKey());
     setFiles((prev) => prev.map((item) => (item.id === id ? { ...item, ...patch } : item)));
   };
 
   const removeItem = (id: string) => {
+    setIdempotencyKey(createIdempotencyKey());
     setFiles((prev) => prev.filter((item) => item.id !== id));
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     if (!shopSlug || files.length === 0) {
       setSubmitError("Please upload at least one document before submitting.");
       return;
     }
     setSubmitError(null);
     setSubmitting(true);
+    setUploadProgress(5);
     try {
       const formData = new FormData();
-      files.forEach((item) => formData.append("files", item.file));
+      files.forEach((item) => formData.append("files", item.file, item.file.name));
       formData.append(
         "options_json",
         JSON.stringify(
@@ -195,17 +313,22 @@ export const CustomerUploadPage: React.FC = () => {
       if (customerPhone.trim()) formData.append("customer_phone", customerPhone.trim());
       if (customerNote.trim()) formData.append("customer_note", customerNote.trim());
 
-      const res = await apiRequest<CustomerSubmissionResponse>(
+      const res = await apiUploadFormData<CustomerSubmissionResponse>(
         `/public/shops/${shopSlug}/requests`,
+        formData,
         {
-          method: "POST",
           auth: false,
-          body: formData,
+          idempotencyKey,
+          onProgress: (pct) => setUploadProgress(pct),
         }
       );
       navigate(`/track/${res.tracking_token}`, { state: { submitted: res } });
     } catch (err) {
-      setSubmitError(err instanceof Error ? err.message : "Upload failed. Please try again.");
+      setSubmitError(
+        err instanceof Error
+          ? err.message
+          : "Cannot connect to printing server. Please check your internet connection and retry."
+      );
     } finally {
       setSubmitting(false);
     }
@@ -226,18 +349,30 @@ export const CustomerUploadPage: React.FC = () => {
       <div className="flex min-h-screen flex-col items-center justify-center bg-slate-50 p-6 text-center dark:bg-navy-950">
         <AlertCircle className="h-10 w-10 text-rose-500" />
         <h1 className="mt-3 text-xl font-bold text-navy-900 dark:text-white">Shop Unavailable</h1>
-        <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
+        <p className="mt-1 max-w-sm text-sm text-slate-600 dark:text-slate-400">
           {loadError || "This QR code does not match an active printing shop."}
         </p>
-        <Link to="/" className="btn-primary mt-6">
-          Visit SmartPrinter Home
-        </Link>
+        <div className="mt-6 flex gap-3">
+          <button type="button" onClick={loadShopInfo} className="btn-primary">
+            <RefreshCw className="h-4 w-4" /> Retry
+          </button>
+          <Link to="/" className="btn-secondary">
+            SmartPrinter Home
+          </Link>
+        </div>
       </div>
     );
   }
 
+  const acceptAttr = [
+    ...shop.accepted_file_types.map((e) => `.${e}`),
+    ...shop.accepted_file_types
+      .map((e) => EXTENSION_TO_MIME[e.toLowerCase()])
+      .filter(Boolean),
+  ].join(",");
+
   return (
-    <div className="min-h-screen bg-slate-50 pb-28 dark:bg-navy-950">
+    <div className="min-h-screen bg-slate-50 pb-36 dark:bg-navy-950">
       {/* Shop Header */}
       <header className="bg-navy-900 text-white">
         <div className="mx-auto max-w-2xl px-4 py-5 sm:px-6">
@@ -321,14 +456,18 @@ export const CustomerUploadPage: React.FC = () => {
                 id="customer-file-input"
                 type="file"
                 multiple
-                disabled={!shop.is_accepting_requests}
-                accept={shop.accepted_file_types.map((e) => `.${e}`).join(",")}
-                onChange={(e) => handleFilesAdded(e.target.files)}
+                disabled={!shop.is_accepting_requests || submitting}
+                accept={acceptAttr}
+                onChange={(e) => {
+                  const picked = e.target.files ? Array.from(e.target.files) : [];
+                  e.target.value = "";
+                  handleFilesAdded(picked);
+                }}
                 className="sr-only"
               />
             </label>
 
-            {submitError && (
+            {submitError && files.length === 0 && (
               <div className="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-700 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-300">
                 {submitError}
               </div>
@@ -363,6 +502,7 @@ export const CustomerUploadPage: React.FC = () => {
                       </div>
                       <button
                         type="button"
+                        disabled={submitting}
                         onClick={() => removeItem(item.id)}
                         aria-label={`Remove ${item.file.name}`}
                         className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/40"
@@ -515,23 +655,58 @@ export const CustomerUploadPage: React.FC = () => {
           {/* Sticky Bottom Checkout Summary Bar */}
           {files.length > 0 && (
             <div className="fixed inset-x-0 bottom-0 z-30 border-t border-slate-200 bg-white/95 p-4 shadow-lg backdrop-blur dark:border-slate-800 dark:bg-navy-900/95">
-              <div className="mx-auto flex max-w-2xl items-center justify-between gap-4">
-                <div>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Estimated Cost ({quote ? `${quote.total_pages} pages` : `${files.length} file(s)`})
-                  </p>
-                  <p className="text-xl font-extrabold text-navy-900 dark:text-white">
-                    {shop.currency} {quote ? quote.estimated_price : "—"}
-                  </p>
+              <div className="mx-auto max-w-2xl space-y-2.5">
+                {submitError && (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-700 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-300"
+                  >
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                    <span className="flex-1">{submitError}</span>
+                  </div>
+                )}
+
+                {submitting && (
+                  <div className="w-full overflow-hidden rounded-full bg-slate-200 dark:bg-navy-800">
+                    <div
+                      className="h-1.5 rounded-full bg-brand-600 transition-all duration-200"
+                      style={{ width: `${Math.max(8, uploadProgress)}%` }}
+                    />
+                  </div>
+                )}
+
+                <div className="flex items-center justify-between gap-4">
+                  <div>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Estimated Cost ({quote ? `${quote.total_pages} pages` : `${files.length} file(s)`})
+                    </p>
+                    <p className="text-xl font-extrabold text-navy-900 dark:text-white">
+                      {shop.currency} {quote ? quote.estimated_price : "—"}
+                    </p>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={submitting || !shop.is_accepting_requests || Boolean(quoteError)}
+                    className="btn-primary px-6 py-3 text-sm"
+                  >
+                    {submitting ? (
+                      <>
+                        <RefreshCw className="h-4 w-4 animate-spin" />
+                        Uploading {uploadProgress}%
+                      </>
+                    ) : submitError ? (
+                      <>
+                        <RefreshCw className="h-4 w-4" />
+                        Retry Upload
+                      </>
+                    ) : (
+                      <>
+                        <CheckCircle2 className="h-4 w-4" />
+                        Submit Print Request
+                      </>
+                    )}
+                  </button>
                 </div>
-                <button
-                  type="submit"
-                  disabled={submitting || !shop.is_accepting_requests || Boolean(quoteError)}
-                  className="btn-primary px-6 py-3 text-sm"
-                >
-                  <CheckCircle2 className="h-4 w-4" />
-                  {submitting ? "Uploading..." : "Submit Print Request"}
-                </button>
               </div>
             </div>
           )}

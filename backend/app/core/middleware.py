@@ -5,9 +5,9 @@ from collections import defaultdict, deque
 from threading import Lock
 from typing import Deque, Dict, Tuple
 
-from fastapi import Request, Response
-from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.core.config import get_settings
 
@@ -48,24 +48,44 @@ class InMemoryRateLimiter:
 rate_limiter = InMemoryRateLimiter()
 
 
-class SecurityHeadersMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next) -> Response:
+class SecurityHeadersMiddleware:
+    """
+    Pure ASGI security & rate-limit middleware.
+    Avoids BaseHTTPMiddleware request-body buffering so large multipart/form-data
+    uploads (up to 25 MB per file) and WebSocket streams pass straight through cleanly.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
         settings = get_settings()
-        if settings.require_https and request.url.scheme != "https":
-            forwarded = request.headers.get("x-forwarded-proto", "")
-            if forwarded.lower() != "https" and request.url.path != "/health":
-                return JSONResponse(
+        headers = Headers(scope=scope)
+        path = scope.get("path", "")
+        method = scope.get("method", "GET").upper()
+        scheme = scope.get("scheme", "http")
+
+        if settings.require_https and scheme != "https":
+            forwarded = headers.get("x-forwarded-proto", "")
+            if forwarded.lower() != "https" and path != "/health":
+                response = JSONResponse(
                     status_code=400,
                     content={"detail": "HTTPS is required in production."},
                 )
+                await response(scope, receive, send)
+                return
 
-        # Rate limiting (bypass in pytest via header or test client host only if explicitly disabled)
-        client_ip = request.headers.get("x-forwarded-for", "").split(",")[0].strip() or (
-            request.client.host if request.client else "unknown"
-        )
-        path = request.url.path
-        if not path.startswith("/health"):
-            is_upload = "/upload" in path or "/requests" in path and request.method == "POST"
+        if method != "OPTIONS" and not path.startswith("/health"):
+            client = scope.get("client")
+            forwarded_for = headers.get("x-forwarded-for", "")
+            client_ip = forwarded_for.split(",")[0].strip() if forwarded_for else (
+                client[0] if client else "unknown"
+            )
+            is_upload = ("/upload" in path) or ("/requests" in path and method == "POST")
             limit = (
                 settings.upload_rate_limit_per_minute
                 if is_upload
@@ -74,17 +94,23 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
             bucket_key = f"{client_ip}:{'upload' if is_upload else 'api'}"
             allowed, retry_after = rate_limiter.check(bucket_key, limit=limit, window_seconds=60)
             if not allowed:
-                return JSONResponse(
+                response = JSONResponse(
                     status_code=429,
-                    content={"detail": "Too many requests. Please try again shortly."},
+                    content={"detail": "Too many requests. Please wait a moment and try again."},
                     headers={"Retry-After": str(retry_after)},
                 )
+                await response(scope, receive, send)
+                return
 
-        response = await call_next(request)
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
-        if settings.is_production:
-            response.headers["Strict-Transport-Security"] = "max-age=63072000; includeSubDomains"
-        return response
+        async def send_with_security_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                resp_headers = MutableHeaders(scope=message)
+                resp_headers["X-Content-Type-Options"] = "nosniff"
+                resp_headers["X-Frame-Options"] = "DENY"
+                resp_headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+                resp_headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+                if settings.is_production:
+                    resp_headers["Strict-Transport-Security"] = "max-age=63072000; includeSubDomains"
+            await send(message)
+
+        await self.app(scope, receive, send_with_security_headers)

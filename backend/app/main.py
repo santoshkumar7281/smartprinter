@@ -3,11 +3,12 @@ import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.api.v1.router import api_router
 from app.core.config import get_settings
@@ -71,8 +72,24 @@ def create_app() -> FastAPI:
         allow_origins=settings.cors_origin_list,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "X-CSRF-Token"],
+        allow_headers=["Authorization", "Content-Type", "X-CSRF-Token", "X-Idempotency-Key"],
     )
+
+    @app.exception_handler(SQLAlchemyError)
+    async def sqlalchemy_exception_handler(_request: Request, exc: SQLAlchemyError):
+        logger.exception("Database operation failed: %s", exc)
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "Database service temporarily unavailable. Please try again shortly."},
+        )
+
+    @app.exception_handler(Exception)
+    async def unhandled_exception_handler(_request: Request, exc: Exception):
+        logger.exception("Unhandled server exception: %s", exc)
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "Server temporarily unavailable. Please try again."},
+        )
 
     @app.get("/health", tags=["System"])
     def health_check():
@@ -80,21 +97,25 @@ def create_app() -> FastAPI:
         try:
             with engine.connect() as conn:
                 conn.execute(text("SELECT 1"))
-        except Exception:
+        except Exception as exc:
+            logger.error("Health check database failure: %s", exc)
             db_ok = False
         storage_ok = True
         try:
             get_storage_backend().exists("__health__")
-        except Exception:
+        except Exception as exc:
+            logger.error("Health check storage failure: %s", exc)
             storage_ok = False
-        return {
-            "status": "ok" if (db_ok and storage_ok) else "degraded",
+        healthy = db_ok and storage_ok
+        payload = {
+            "status": "ok" if healthy else "degraded",
             "service": "smartprinter-api",
             "environment": settings.app_env,
             "database": "ok" if db_ok else "error",
             "storage": "ok" if storage_ok else "error",
             "timestamp_utc": utcnow().isoformat(),
         }
+        return JSONResponse(status_code=200 if healthy else 503, content=payload)
 
     app.include_router(api_router, prefix=settings.api_v1_prefix)
 
